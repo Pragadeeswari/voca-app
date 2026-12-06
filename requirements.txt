@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+google-genai
+google-cloud-firestore
+google-cloud-storage
+reportlab
+websockets
