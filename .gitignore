@@ -1,0 +1,5 @@
+venv/
+voca-ui/node_modules/
+voca-ui/dist/
+__pycache__/
+key.json
