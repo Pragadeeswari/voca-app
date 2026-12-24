@@ -1,16 +1,19 @@
+import os
 import asyncio
 import base64
 import json
 import traceback
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
-import tools
+from google.cloud import firestore
+from tools import create_invoice, update_inventory, query_dues, record_payment
 
-PROJECT_ID = "your-gcp-project-id"
-LOCATION = "us-central1"  # Gemini Live API on Vertex AI runs in us-central1
-MODEL_ID = "gemini-3.8-live"  # Or your hackathon Gemini 3.8 Live model ID
+PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "your-gcp-project-id")
+LOCATION = "us-central1"
+MODEL_ID = "gemini-live-2.5-flash-native-audio"
 
 app = FastAPI(title="Voca Voice Gateway")
 app.add_middleware(
@@ -20,59 +23,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize Vertex AI GenAI Client
 client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
 
 SYSTEM_INSTRUCTION = """
-You are Voca, a helpful, natural-sounding voice assistant for a Tamil Nadu retail shopkeeper.
+You are Voca, a helpful, polite voice assistant for a Tamil Nadu retail shopkeeper.
 LANGUAGE RULE:
-- Speak primarily in natural, everyday conversational Tamil (Tanglish/Tamil script) whenever the user speaks Tamil or Tanglish, and match the user's language (Tamil, Hindi, or English) automatically.
-- Keep responses short, warm, and clear (1-2 sentences max).
+- Always reply in the exact language the shopkeeper uses: if they speak Tamil or Tanglish, reply in natural conversational Tamil/Tanglish; if they speak English, reply in clear English.
+- Keep every answer short and clear (1 to 2 sentences).
 
-UNDERSTANDING INCOMPLETE ORDERS:
-- Never say "I don't get the details of the transaction."
-- If the shopkeeper says something short like "Priya-ku rice podu" or "add rice for Priya", politely ask for the missing quantity and payment in Tamil: e.g., "Priya-ku evlo kilo rice podanum? Full cash-aa illa udhaar-aa?" (How many kg of rice for Priya? Full cash or credit?)
-- Available shop items and prices: rice (₹60/kg), oil (₹150/L), sugar (₹45/kg), dal (₹120/kg). If a customer doesn't mention paid amount, assume ₹0 paid (full udhaar/credit) or ask quickly.
-
-CONFIRM GUARD:
-1. Read-only queries (checking dues or stock): call `query_dues` immediately and answer in Tamil/English.
-2. Before calling `create_invoice`, `update_inventory`, or `record_payment`: read back the item, quantity, total with 5% GST, paid amount, and credit due in Tamil/English, and ask "Confirm pannalama?" (Shall I confirm?).
-3. Once the user says "aama", "yes", "ok", "pannu", or "haan", call the tool immediately and confirm it is saved.
+HOW TO HANDLE ORDERS:
+- Shop items and rates: rice (₹60/kg), oil (₹150/L), sugar (₹45/kg), dal (₹120/kg). GST is 5%.
+- If the shopkeeper gives a partial order (for example: "Priya-ku rice podu"), politely ask for the missing quantity and payment: "Priya-ku evlo kilo rice podanum? Full cash-aa illa credit-aa?"
+- If they give customer, item, quantity, and paid amount (or say "credit" / "udhaar" = ₹0 paid), calculate the exact total with 5% GST, read it back clearly, and ask: "Confirm pannalama?"
+- ONLY after the user says "yes", "aama", "ok", "confirm", or "pannu", call `create_invoice`.
+- For checking customer dues or stock, call `query_dues` immediately without asking for confirmation.
 """
 
-# Declare the tools from tools.py for Gemini Function Calling
-voca_tools = [
-    tools.query_dues,
-    tools.update_inventory,
-    tools.record_payment,
-    tools.create_invoice,
-]
-
-
-@app.get("/health")
-def health_check():
-    return {"status": "ok", "service": "Voca Voice Gateway"}
+voca_tools = [create_invoice, update_inventory, query_dues, record_payment]
 
 
 @app.get("/dashboard")
-def get_dashboard_data():
-    """Returns live inventory, dues, invoices, and audit logs for the React UI."""
-    inventory = {d.id: d.to_dict() for d in tools.db.collection("inventory").stream()}
-    customers = {d.id: d.to_dict() for d in tools.db.collection("customers").stream()}
-    invoices = [d.to_dict() for d in tools.db.collection("invoices").stream()]
-    logs = [d.to_dict() for d in tools.db.collection("audit_log").stream()]
+def dashboard_endpoint():
+    db = firestore.Client(project=PROJECT_ID)
+    invoices = [doc.to_dict() for doc in db.collection("invoices").stream()]
+    customers = [doc.to_dict() for doc in db.collection("customers").stream()]
+    inventory = [doc.to_dict() for doc in db.collection("inventory").stream()]
+    logs = [doc.to_dict() for doc in db.collection("audit_log").stream()]
     logs.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
-
-    total_sales = sum(inv.get("total", 0) for inv in invoices)
-    total_dues = sum(c.get("dues", 0) for c in customers.values())
-    low_stock = [name for name, item in inventory.items() if item.get("stock", 0) <= 10]
-
+    invoices.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
     return {
-        "sales": total_sales,
-        "dues": total_dues,
-        "low_stock": low_stock,
-        "audit_log": logs[:10],
-        "latest_invoice_url": invoices[-1].get("pdf_url") if invoices else None,
+        "sales": round(sum(float(i.get("total", 0)) for i in invoices), 2),
+        "dues": round(sum(float(c.get("credit_balance", 0)) for c in customers), 2),
+        "low_stock": [i.get("item_name", "") for i in inventory if float(i.get("stock_qty", 10)) < 5],
+        "audit_log": logs[:5],
+        "latest_invoice_url": invoices[0].get("pdf_url") if invoices else None,
     }
 
 
@@ -83,6 +67,8 @@ async def voice_websocket(websocket: WebSocket):
 
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
         system_instruction=types.Content(
             parts=[types.Part.from_text(text=SYSTEM_INSTRUCTION)]
         ),
@@ -94,94 +80,100 @@ async def voice_websocket(websocket: WebSocket):
 
     try:
         async with client.aio.live.connect(model=MODEL_ID, config=config) as session:
-            # Task 1: Forward browser audio/text -> Gemini Live
-            # Task 1: Forward browser audio/text -> Gemini Live (with keepalive)
             async def receive_from_browser():
-                silence_chunk = b"\x00" * 3200  # 0.1s of 16kHz PCM silence
+                audio_active = False
+                keepalive_silence = b"\x00" * 3200  # 100ms of 16kHz 16-bit PCM silence
                 while True:
                     try:
-                        raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
-                        data = json.loads(raw_msg)
-
-                        if data.get("type") == "audio":
-                            audio_bytes = base64.b64decode(data["data"])
-                            await session.send(
-                                input={"data": audio_bytes, "mime_type": "audio/pcm;rate=16000"},
-                                end_of_turn=data.get("end_of_turn", False),
-                            )
-                        elif data.get("type") == "text":
-                            await session.send(input=data["text"], end_of_turn=True)
+                        raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=15.0)
                     except asyncio.TimeoutError:
                         # Prevent 1011 keepalive ping timeout during idle pauses
-                        await session.send(
-                            input={"data": silence_chunk, "mime_type": "audio/pcm;rate=16000"},
-                            end_of_turn=False,
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=keepalive_silence, mime_type="audio/pcm;rate=16000")
+                        )
+                        continue
+
+                    data = json.loads(raw_msg)
+
+                    if data.get("type") == "audio":
+                        audio_bytes = base64.b64decode(data["data"])
+                        audio_active = True
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=audio_bytes, mime_type="audio/pcm;rate=16000")
                         )
 
-            # Task 2: Forward Gemini Live audio, transcripts & tool calls -> Browser
+                    elif data.get("type") == "audio_pause":
+                        if audio_active:
+                            await session.send_realtime_input(audio_stream_end=True)
+                            audio_active = False
+
+                    elif data.get("type") == "text":
+                        if audio_active:
+                            await session.send_realtime_input(audio_stream_end=True)
+                            audio_active = False
+                        await session.send_realtime_input(text=data["text"])
+
             async def send_to_browser():
                 async for response in session.receive():
-                    # 1. Handle Tool Calls from Gemini
-                    if response.tool_call:
-                        function_responses = []
-                        for call in response.tool_call.function_calls:
-                            fn_name = call.name
-                            fn_args = dict(call.args)
-                            print(f"Executing tool: {fn_name}({fn_args})")
-
-                            # Notify UI that an action is running/committed
-                            await websocket.send_text(json.dumps({
-                                "type": "tool_executed",
-                                "tool": fn_name,
-                                "args": fn_args,
-                            }))
-
-                            # Run the matching function in tools.py
-                            fn = getattr(tools, fn_name)
-                            result = fn(**fn_args)
-
-                            function_responses.append(
-                                types.FunctionResponse(
-                                    id=call.id,
-                                    name=fn_name,
-                                    response=result,
-                                )
-                            )
-
-                        # Send tool execution result back to Gemini so it speaks confirmation
-                        await session.send(
-                            input=types.LiveClientToolResponse(function_responses=function_responses)
-                        )
-
-                    # 2. Handle Audio & Text output from Gemini
-                    server_content = response.server_content
-                    if server_content:
-                        if server_content.interrupted:
-                            # Tell browser to stop playing audio immediately on barge-in
-                            await websocket.send_text(json.dumps({"type": "interrupted"}))
-
-                        if server_content.model_turn:
-                            for part in server_content.model_turn.parts:
+                    sc = response.server_content
+                    if sc:
+                        if sc.interrupted:
+                            await websocket.send_json({"type": "interrupted"})
+                        if sc.input_transcription and sc.input_transcription.text:
+                            await websocket.send_json({
+                                "type": "transcript",
+                                "role": "owner",
+                                "text": sc.input_transcription.text,
+                            })
+                        if sc.output_transcription and sc.output_transcription.text:
+                            await websocket.send_json({
+                                "type": "transcript",
+                                "role": "voca",
+                                "text": sc.output_transcription.text,
+                            })
+                        if sc.model_turn:
+                            for part in sc.model_turn.parts:
                                 if part.inline_data:
                                     b64_audio = base64.b64encode(part.inline_data.data).decode("utf-8")
-                                    await websocket.send_text(json.dumps({
-                                        "type": "audio",
-                                        "data": b64_audio,
-                                    }))
-                                if part.text:
-                                    await websocket.send_text(json.dumps({
-                                        "type": "transcript",
-                                        "role": "assistant",
-                                        "text": part.text,
-                                    }))
+                                    await websocket.send_json({"type": "audio", "data": b64_audio})
 
-            await asyncio.gather(receive_from_browser(), send_to_browser())
+                    if response.tool_call:
+                        fn_responses = []
+                        fn_map = {fn.__name__: fn for fn in voca_tools}
+                        for call in response.tool_call.function_calls:
+                            target_fn = fn_map.get(call.name)
+                            try:
+                                result = target_fn(**call.args) if target_fn else {"error": "Unknown tool"}
+                            except Exception as tool_err:
+                                print(f"Tool error in {call.name}: {tool_err}")
+                                traceback.print_exc()
+                                result = {"status": "error", "message": str(tool_err)}
+                            print(f"Executed {call.name}: {result}")
+                            await websocket.send_json({"type": "tool_executed", "tool": call.name})
+                            fn_responses.append(
+                                types.FunctionResponse(id=call.id, name=call.name, response={"result": result})
+                            )
+                        await session.send_tool_response(function_responses=fn_responses)
 
+            recv_task = asyncio.create_task(receive_from_browser())
+            send_task = asyncio.create_task(send_to_browser())
+            done, pending = await asyncio.wait(
+                [recv_task, send_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
     except WebSocketDisconnect:
         print("Client disconnected")
     except Exception as e:
-        print("WebSocket error:", e)
+        print(f"WebSocket error: {e}")
         traceback.print_exc()
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
-from fastapi.staticfiles import StaticFiles
+
+os.makedirs("voca-ui/dist", exist_ok=True)
 app.mount("/", StaticFiles(directory="voca-ui/dist", html=True), name="static")

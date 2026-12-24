@@ -5,7 +5,7 @@ from google.cloud import storage
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-PROJECT_ID = "your-gcp-project-id"
+PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "your-gcp-project-id")
 BUCKET_NAME = "voca-invoices-buckets"
 
 db = firestore.Client(project=PROJECT_ID)
